@@ -3,8 +3,6 @@
 1、简介
 ion-sfu作为ion分布式架构里的核心模块，SFU是选择转发单元的简称，可以分发WebRTC的媒体流。ion-sfu从pion/ion拆分出来，经过社区打磨，是目前GO方案中最成熟且使用最广的SFU。
 
-
-
 https://github.com/pion/ion-sfu
 
 已经有多家开始商用了，这点国外比较快，比如：
