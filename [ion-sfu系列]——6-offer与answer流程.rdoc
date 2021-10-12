@@ -1,0 +1,153 @@
+1 前言
+之前的文章已经介绍了前两次重协商：
+
+客户端sdk的pub的dc已经打通，此时使用dc控制simulcast和监听audiolevel speaker
+客户端sdk的sub订阅到了房间内的流。
+接下来，SDK推流是第三次协商了
+
+2 offer流程
+当点击ion-sfu的demo里“publish”按钮的时候，就会触发ion-sdk-js的操作：
+
+把音视频track增加到pub的pc，此时会触发onNegotiationNeeded
+
+首先来看一下ion-sdk-js的代码：
+
+this.transports[Role.pub].pc.onnegotiationneeded = this.onNegotiationNeeded.bind(this);
+
+这里把onNegotiationNeeded绑定到了pc.onnegotiationneeded，意思是当推流增加track到pc时，就会触发onNegotiationNeeded 参考：https://developer.mozilla.org/en-US/docs/Web/API/RTCPeerConnection/onnegotiationneeded
+
+接下来看一下onNegotiationNeeded，是个标准的重协商流程
+
+private async onNegotiationNeeded() {
+    if (!this.transports) {
+      throw Error(ERR_NO_SESSION);
+    }
+
+    let offer: RTCSessionDescriptionInit | undefined;
+    let answer: RTCSessionDescriptionInit | undefined;
+    try {
+      offer = await this.transports[Role.pub].pc.createOffer();
+      await this.transports[Role.pub].pc.setLocalDescription(offer);
+      answer = await this.signal.offer(offer);//在这里发送offer到SFU
+      await this.transports[Role.pub].pc.setRemoteDescription(answer);
+    } catch (err) {
+      /* tslint:disable-next-line:no-console */
+      console.error(err);
+      if (this.onerrnegotiate) this.onerrnegotiate(Role.pub, err, offer, answer);
+    }
+  }
+接下来看一下SFU里的处理：
+
+func (p *JSONSignal) Handle(ctx context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.Request) {
+....
+case "offer":
+        var negotiation Negotiation
+        err := json.Unmarshal(*req.Params, &negotiation)
+        if err != nil {
+            p.Logger.Error(err, "connect: error parsing offer")
+            replyError(err)
+            break
+        }
+        //调用peerLocal.Answer()
+        answer, err := p.Answer(negotiation.Desc)
+        if err != nil {
+            replyError(err)
+            break
+        }
+        // 发送answer
+        _ = conn.Reply(ctx, req.ID, answer)
+func (p *PeerLocal) Answer(sdp webrtc.SessionDescription) (*webrtc.SessionDescription, error) {
+....//这里调用了publisher.Answer()
+    answer, err := p.publisher.Answer(sdp)
+    if err != nil {
+        return nil, fmt.Errorf("error creating answer: %v", err)
+    }
+
+    Logger.V(0).Info("PeerLocal send answer", "peer_id", p.id)
+
+    return &answer, nil
+}
+// 这里可以看到Publisher.Answer就是标准的协商流程
+// 在前边的文章详细介绍过什么叫协商和重协商，这里不在重复了
+func (p *Publisher) Answer(offer webrtc.SessionDescription) (webrtc.SessionDescription, error) {
+    if err := p.pc.SetRemoteDescription(offer); err != nil {
+        return webrtc.SessionDescription{}, err
+    }
+
+    for _, c := range p.candidates {
+        if err := p.pc.AddICECandidate(c); err != nil {
+            Logger.Error(err, "Add publisher ice candidate to peer err", "peer_id", p.id)
+        }
+    }
+    p.candidates = nil
+
+    answer, err := p.pc.CreateAnswer(nil)
+    if err != nil {
+        return webrtc.SessionDescription{}, err
+    }
+    if err := p.pc.SetLocalDescription(answer); err != nil {
+        return webrtc.SessionDescription{}, err
+    }
+    return answer, nil
+}
+3 answer流程
+func (p *JSONSignal) Handle(ctx context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.Request) {
+....
+    case "answer":
+        var negotiation Negotiation
+        err := json.Unmarshal(*req.Params, &negotiation)
+        if err != nil {
+            p.Logger.Error(err, "connect: error parsing offer")
+            replyError(err)
+            break
+        }
+        // peerLocal.SetRemoteDescription
+        err = p.SetRemoteDescription(negotiation.Desc)
+        if err != nil {
+            replyError(err)
+        }
+
+
+func (p *PeerLocal) SetRemoteDescription(sdp webrtc.SessionDescription) error {
+    if p.subscriber == nil {
+        return ErrNoTransportEstablished
+    }
+    p.Lock()
+    defer p.Unlock()
+
+    Logger.V(0).Info("PeerLocal got answer", "peer_id", p.id)
+  // 这里调用subscriber.SetRemoteDescription
+    if err := p.subscriber.SetRemoteDescription(sdp); err != nil {
+        return fmt.Errorf("setting remote description: %w", err)
+    }
+
+    p.remoteAnswerPending = false
+
+    if p.negotiationPending {//这里两个标志位是为了防止重协商竞争冲突
+        p.negotiationPending = false
+        p.subscriber.negotiate()
+    }
+
+    return nil
+}
+
+  //这里仅仅是调用pc.SetRemoteDescription
+func (s *Subscriber) SetRemoteDescription(desc webrtc.SessionDescription) error {
+    if err := s.pc.SetRemoteDescription(desc); err != nil {
+        Logger.Error(err, "SetRemoteDescription error")
+        return err
+    }
+.....
+
+    return nil
+}
+至此，第三次重协商完成，两端交换完sdp，接下来ice打通后会推流过来。
+
+4 总结
+pub在第一次协商后，只打通了dc，此时使用dc控制simulcast和监听audiolevel speaker，也可以定制自己的dc
+
+这样的好处是灵活。
+
+sub在第二次协商后，可以订阅到房间内的其他人的流了。
+
+pub在第三次协商时，是增加音视频track后，然后走标准重协商流程，开始推流。
