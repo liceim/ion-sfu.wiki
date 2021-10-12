@@ -32,6 +32,7 @@ A virtual office for remote teams
 支持单端口，大大降低部署难度
 完善的抗弱网机制，抗丢包40%左右，支持TWCC/REMB+PLI/FIR+Nack+SR/RR等
 配套SDK完善，JS/Flutter/GO等
+
 3、使用方式
 ion-sfu使用方式有两种：
 
