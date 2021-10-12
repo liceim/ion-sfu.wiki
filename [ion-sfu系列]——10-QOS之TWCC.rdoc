@@ -1,0 +1,405 @@
+1 TWCC简介
+在之前的文章，介绍过TWCC的SDP、流程、组包结构，先熟悉一下： https://zhuanlan.zhihu.com/p/206656654
+
+RFC：
+
+https://datatracker.ietf.org/doc/html/draft-holmer-rmcat-transport-wide-cc-extensions-01
+
+作者有幸在pion实现了sdp以及rtcp对于twcc的支持：
+
+https://github.com/pion/sdp/pull/30
+
+https://github.com/pion/rtcp/pull/42
+
+但是细节很容易忘记，熟悉细节的最好方式就是结合文档来使用IDE调试
+
+这篇文章重点介绍ion-sfu里的实现
+
+2 TWCC Responder结构
+使用这个Responder来计算twcc的
+
+//rtp扩展信息
+type rtpExtInfo struct {
+    ExtTSN    uint32//扩展SN，非RTP标准SN
+    Timestamp int64//时间戳
+}
+
+type Responder struct {
+    sync.Mutex
+
+    extInfo     []rtpExtInfo//扩展信息数组
+    lastReport  int64//上一次报告时间
+    cycles      uint32//SN环回计数，比如过一轮+63356
+    lastExtSN   uint32//最后一个扩展SN
+    pktCtn      uint8
+    lastSn      uint16
+    lastExtInfo uint16
+    mSSRC       uint32
+    sSSRC       uint32
+
+    len      uint16
+    deltaLen uint16
+    payload  [100]byte
+    deltas   [200]byte
+    chunk    uint16
+
+    onFeedback func(packet rtcp.RawPacket)
+}
+3 TWCC 数据来源
+这里的SN其实是扩展SN
+
+marker代表本包是否是一帧图像RTP包的结尾：
+
+比如一个I帧是拆多个RTP包，前几个marker为false，最后1个为true
+
+比如一个非关键帧，marker为true
+
+func (t *Responder) Push(sn uint16, timeNS int64, marker bool) {
+    t.Lock()
+    defer t.Unlock()
+
+    //满足这个条件时回环：
+  // 上次的SN  t.lastSn=65535，65535&0xffff=0xffff=65535>0xf000
+  // 本次的sn=0
+    if sn < 0x0fff && (t.lastSn&0xffff) > 0xf000 {
+        t.cycles += 1 << 16//累加65536
+    }
+
+    //放到数组里
+    t.extInfo = append(t.extInfo, rtpExtInfo{
+        ExtTSN:    t.cycles | uint32(sn),
+        Timestamp: timeNS / 1e3,
+    })
+
+    if t.lastReport == 0 {
+        t.lastReport = timeNS//初始化lastReport
+    }
+
+    //记录lastSn
+    t.lastSn = sn
+    delta := timeNS - t.lastReport
+
+    //计算并发送条件：
+  //扩展信息数组>20 并且
+  //发送间隔达到阈值10ms 或者帧结尾为true间隔50ms
+    if len(t.extInfo) > 20 && t.mSSRC != 0 &&
+        (delta >= tccReportDelta || len(t.extInfo) > 100 || (marker && delta >= tccReportDeltaAfterMark)) {
+        if pkt := t.buildTransportCCPacket(); pkt != nil {
+            t.onFeedback(pkt)
+        }
+        t.lastReport = timeNS
+    }
+}
+4 TWCC包结构
+参考：
+
+https://datatracker.ietf.org/doc/html/draft-holmer-rmcat-transport-wide-cc-extensions-01
+
+包结构：
+
+0                   1                   2                   3
+    0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
+   +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+   |V=2|P|  FMT=15 |    PT=205     |           length              |
+   +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+   |                     SSRC of packet sender                     |
+   +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+   |                      SSRC of media source                     |
+   +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+   |      base sequence number     |      packet status count      |
+   +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+   |                 reference time                | fb pkt. count |
+   +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+   |          packet chunk         |         packet chunk          |
+   +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+   .                                                               .
+   .                                                               .
+   +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+   |         packet chunk          |  recv delta   |  recv delta   |
+   +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+   .                                                               .
+   .                                                               .
+   +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+   |           recv delta          |  recv delta   | zero padding  |
+   +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+思路：
+
+计算基础信息写入twcc头：
+SN(base sequence number)
+包状态个数(packet status count)
+参考时间(reference time )
+反馈twcc包的计数，递增(fb pkt. count)
+记录status变化，制作状态块，填充到twcc
+记录delta，填充到twcc
+这里有两种状态块：
+
+Run length chunk：当我们连续收到多个数据包，他们都有相同的到达状态，就可以用这种编码方式
+0                   1
+       0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5
+      +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+      |T| S |       Run Length        |
+      +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+chunk type (T): 为0，表示为Run length chunk
+packet status symbol (S): 包状态符号，有四种：
+00 Packet not received
+01 Packet received, small delta （所谓small detal是指能用一个字节表示的数值）
+10 Packet received, large ornegative delta （large即是能用两个字节表示的数值）
+11 [Reserved]
+Status vector chunk：这种表示方式用于每个数据包都需要自己的状态表示码。但是这里的S就不是上面的意思。
+0                   1
+0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|T|S|       symbol list         |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+chunk type (T): 为1，表示为Status vector chunk
+symbol size (S):
+s = 0 时，表示symbollist的每一个bit能表示一个数据包的到达状态，此时最多存14个
+
+0 Packet not received
+1 Packet received, small delta
+
+s = 1 时，表示symbollist每两个bit表示一个数据包的状态，此时最多存7个
+00 Packet not received
+01 Packet received, small delta
+10 Packet received, large ornegative delta
+11 [Reserved]
+5 TWCC逻辑代码
+填充两种状态块和时间差delta细节是很多的：
+
+推荐使用IDE实际debug一下
+debug时，翻阅文章和代码理解
+下边直接上代码
+
+func (t *Responder) buildTransportCCPacket() rtcp.RawPacket {
+    if len(t.extInfo) == 0 {
+        return nil
+    }
+
+    //按ExtTSN从小到大排序
+    sort.Slice(t.extInfo, func(i, j int) bool {
+        return t.extInfo[i].ExtTSN < t.extInfo[j].ExtTSN
+    })
+
+  //新建一个tccPkts切片，把老的extInfo拷贝进去，因为中间可能存在SN跳跃，不方便计算，所以要补充
+    tccPkts := make([]rtpExtInfo, 0, int(float64(len(t.extInfo))*1.2))
+    for _, tccExtInfo := range t.extInfo {
+        if tccExtInfo.ExtTSN < t.lastExtSN {
+            continue//这个不会触发
+        }
+
+    //如果扩展SN有跳跃，则补充中间缺少的
+        if t.lastExtSN != 0 {
+            for j := t.lastExtSN + 1; j < tccExtInfo.ExtTSN; j++ {
+                tccPkts = append(tccPkts, rtpExtInfo{ExtTSN: j})
+            }
+        }
+    //记录最后一个
+        t.lastExtSN = tccExtInfo.ExtTSN
+        tccPkts = append(tccPkts, tccExtInfo)
+    }
+
+  //清空extInfo
+    t.extInfo = t.extInfo[:0]
+
+    firstRecv := false
+    same := true
+    timestamp := int64(0)
+    lastStatus := rtcp.TypeTCCPacketReceivedWithoutDelta
+    maxStatus := rtcp.TypeTCCPacketNotReceived
+
+    var statusList deque.Deque
+    statusList.SetMinCapacity(3)
+
+  //循环计算：
+  //0、计算基础SN、包状态个数、参考时间，写入twcc头
+  //1、记录status变化，制作状态块，填充twcc
+  //2、计算包之间delta，填充twcc
+    for _, stat := range tccPkts {
+        status := rtcp.TypeTCCPacketNotReceived
+        if stat.Timestamp != 0 {
+            var delta int64
+      //拿第一个包来算base sequence number、packet status count、reference time
+            if !firstRecv {
+                firstRecv = true
+        //计算refTime：stat.Timestamp(us)/64ms(64000us)
+                refTime := stat.Timestamp / 64e3
+                timestamp = refTime * 64e3//时间戳的整数
+                t.writeHeader(//写入twcc头
+                    uint16(tccPkts[0].ExtTSN),//基础SN：base sequence number
+                    uint16(len(tccPkts)),//包状态个数：packet status count
+                    uint32(refTime),//参考时间：reference time
+                )
+                t.pktCtn++//本包是第几个transport-cc包，每次加1，然后发送给客户端
+            }
+
+      //差值delta=(每个包的真实时间戳(us)-基准时间戳)/250us
+            delta = (stat.Timestamp - timestamp) / 250
+      //如果超出范围
+            if delta < 0 || delta > 255 {
+                status = rtcp.TypeTCCPacketReceivedLargeDelta
+                rDelta := int16(delta)
+                if int64(rDelta) != delta {
+                    if rDelta > 0 {
+                        rDelta = math.MaxInt16
+                    } else {
+                        rDelta = math.MinInt16
+                    }
+                }
+        //存储时间差delta
+                t.writeDelta(status, uint16(rDelta))
+            } else {
+        //一般是这种，包间隔在255us内
+                status = rtcp.TypeTCCPacketReceivedSmallDelta
+                t.writeDelta(status, uint16(delta))
+            }
+      //记录时间戳
+            timestamp = stat.Timestamp
+        }
+
+    //如果近几个包类型相同，并且长度>7，使用RunLengthChunk格式写入
+        if same && status != lastStatus && lastStatus != rtcp.TypeTCCPacketReceivedWithoutDelta {
+            if statusList.Len() > 7 {
+                t.writeRunLengthChunk(lastStatus, uint16(statusList.Len()))
+                statusList.Clear()
+                lastStatus = rtcp.TypeTCCPacketReceivedWithoutDelta
+                maxStatus = rtcp.TypeTCCPacketNotReceived
+                same = true
+            } else {
+                same = false
+            }
+        }
+
+    //存储status
+        statusList.PushBack(status)
+        if status > maxStatus {
+            maxStatus = status
+        }
+        lastStatus = status
+
+    //如果几个包类型不同，并且包含TypeTCCPacketReceivedLargeDelta状态，则最多存7个，写入StatusSymbolChunk
+        if !same && maxStatus == rtcp.TypeTCCPacketReceivedLargeDelta && statusList.Len() > 6 {
+            for i := 0; i < 7; i++ {
+                t.createStatusSymbolChunk(rtcp.TypeTCCSymbolSizeTwoBit, statusList.PopFront().(uint16), i)
+            }
+            t.writeStatusSymbolChunk(rtcp.TypeTCCSymbolSizeTwoBit)
+            lastStatus = rtcp.TypeTCCPacketReceivedWithoutDelta
+            maxStatus = rtcp.TypeTCCPacketNotReceived
+            same = true
+
+            for i := 0; i < statusList.Len(); i++ {
+                status = statusList.At(i).(uint16)
+                if status > maxStatus {
+                    maxStatus = status
+                }
+                if same && lastStatus != rtcp.TypeTCCPacketReceivedWithoutDelta && status != lastStatus {
+                    same = false
+                }
+                lastStatus = status
+            }
+     //如果几个包类型不同，并且不包含TypeTCCPacketReceivedLargeDelta状态，则最多存14个，写入StatusSymbolChunk
+        } else if !same && statusList.Len() > 13 {
+            for i := 0; i < 14; i++ {
+                t.createStatusSymbolChunk(rtcp.TypeTCCSymbolSizeOneBit, statusList.PopFront().(uint16), i)
+            }
+            t.writeStatusSymbolChunk(rtcp.TypeTCCSymbolSizeOneBit)
+            lastStatus = rtcp.TypeTCCPacketReceivedWithoutDelta
+            maxStatus = rtcp.TypeTCCPacketNotReceived
+            same = true
+        }
+    }
+
+  //如果有剩余的，继续填充状态块
+    if statusList.Len() > 0 {
+        if same {
+            t.writeRunLengthChunk(lastStatus, uint16(statusList.Len()))
+        } else if maxStatus == rtcp.TypeTCCPacketReceivedLargeDelta {
+            for i := 0; i < statusList.Len(); i++ {
+                t.createStatusSymbolChunk(rtcp.TypeTCCSymbolSizeTwoBit, statusList.PopFront().(uint16), i)
+            }
+            t.writeStatusSymbolChunk(rtcp.TypeTCCSymbolSizeTwoBit)
+        } else {
+            for i := 0; i < statusList.Len(); i++ {
+                t.createStatusSymbolChunk(rtcp.TypeTCCSymbolSizeOneBit, statusList.PopFront().(uint16), i)
+            }
+            t.writeStatusSymbolChunk(rtcp.TypeTCCSymbolSizeOneBit)
+        }
+    }
+
+  //计算rtp标准头信息：长度、类型、pading等
+    pLen := t.len + t.deltaLen + 4
+    pad := pLen%4 != 0
+    var padSize uint8
+    for pLen%4 != 0 {
+        padSize++
+        pLen++
+    }
+    hdr := rtcp.Header{
+        Padding: pad,
+        Length:  (pLen / 4) - 1,
+        Count:   rtcp.FormatTCC,
+        Type:    rtcp.TypeTransportSpecificFeedback,
+    }
+  //序列化头
+    hb, _ := hdr.Marshal()
+  //复制状态块、时间差delta
+    pkt := make(rtcp.RawPacket, pLen)
+    copy(pkt, hb)
+    copy(pkt[4:], t.payload[:t.len])
+    copy(pkt[4+t.len:], t.deltas[:t.deltaLen])
+    if pad {
+        pkt[len(pkt)-1] = padSize
+    }
+    t.deltaLen = 0
+    return pkt
+}
+setNBitsOfUint16在这里主要用于把某个比特位，置为某个值，比如：
+
+//把chunk从左数第0个比特位，置为1，即T=1
+
+t.chunk = setNBitsOfUint16(t.chunk, 1, 0, 1)
+
+//把chunk从左数第1个比特位，置为symbolSize
+
+t.chunk = setNBitsOfUint16(t.chunk, 1, 1, symbolSize)
+
+//截断val，保留size个比特位，左移到startIndex的位置，返回"src|上它"的结果
+//&= 操作：当两个比特位同时为1的时候，结果为1。 例如 0000 0100 & 0000 1111 => 0000 0100 => 4
+//|= 操作：当两个比特位只要有一个为1，结果为1。
+func setNBitsOfUint16(src, size, startIndex, val uint16) uint16 {
+    if startIndex+size > 16 {
+        return 0
+    }
+
+    // 截断val到size个bits位
+    // (1 << size) - 1  先左移size位，再减1，恰好是size个二进制1，如1<<3=8, 8-1=7=111(bit)
+    // &= size个1  如：val &= 0...111(bit),即除了后三位，前边抹掉了
+    val &= (1 << size) - 1
+
+    return src | (val << (16 - size - startIndex))val<<13-1  0111 0000 0000 0000
+}
+
+
+func (t *Responder) writeStatusSymbolChunk(symbolSize uint16) {
+  //把chunk从左数第0个比特位，置为1，即T=1
+    t.chunk = setNBitsOfUint16(t.chunk, 1, 0, 1)
+  //把chunk从左数第1个比特位，置为symbolSize
+    t.chunk = setNBitsOfUint16(t.chunk, 1, 1, symbolSize)
+    binary.BigEndian.PutUint16(t.payload[t.len:], t.chunk)
+    t.chunk = 0
+    t.len += 2
+}
+算出rtcp-twcc包之后，就要发送给对端了。
+
+对端计算出自己的可用带宽，并调整编码+发送码率，从而达到了BWE（带宽估计）的目的。
+
+6 总结
+Push是数据来源函数
+buildTransportCCPacket是计算函数
+计算基础信息写入twcc头：
+SN(base sequence number)
+包状态个数(packet status count)
+参考时间(reference time )
+反馈twcc包的计数，递增(fb pkt. count)
+记录status变化，制作状态块，填充到twcc
+记录delta，填充到twcc
+发送twcc到对端，对端调整码率，从而达到控制带宽效果
