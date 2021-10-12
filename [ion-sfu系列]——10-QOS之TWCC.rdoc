@@ -1,9 +1,7 @@
 1 TWCC简介
 在之前的文章，介绍过TWCC的SDP、流程、组包结构，先熟悉一下： https://zhuanlan.zhihu.com/p/206656654
-
+https://pic1.zhimg.com/v2-3c129fdd22621325ae123def8408c6e6_1440w.jpg?source=172ae18b
 RFC：
-
-https://datatracker.ietf.org/doc/html/draft-holmer-rmcat-transport-wide-cc-extensions-01
 
 作者有幸在pion实现了sdp以及rtcp对于twcc的支持：
 
