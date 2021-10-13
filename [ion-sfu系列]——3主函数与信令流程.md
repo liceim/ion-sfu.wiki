@@ -101,8 +101,11 @@ JsonRPC所有的信令都会进入Handle函数
 为了简化流程，可以暂时不看Trickle和OnIceCandidate函数，这个是开启trickle-ICE时才会有
 
 // Handle incoming RPC call events like join, answer, offer and trickle
+
 // JSONSignal是继承了LocalPeer，所以会继承一些属性和回调：OnOffer等。
+
 // 可以在浏览器端ws网络工具里查看具体信令内容
+
 func (p *JSONSignal) Handle(ctx context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.Request) {
 	replyError := func(err error) {
 		_ = conn.ReplyWithError(ctx, req.ID, &jsonrpc2.Error{
