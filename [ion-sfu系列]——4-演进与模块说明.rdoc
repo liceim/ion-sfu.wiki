@@ -26,8 +26,10 @@ ion-sfu最早从ion抽出来，经过长时间的演变和社区的打磨，功�
 Simulcast，大小流支持
 Qos优化，TWCC/REMB+PLI/FIR+Nack+SR/RR等
 发音检测、定制dc等
+
 2 模块介绍
-SFU
+
+== SFU
 一个SFU里应包含多个会话(房间)
 
 // SFU represents an sfu instance
@@ -39,11 +41,14 @@ type SFU struct {//业务可以派生SFU来构建自己的类
     datachannels []*Datachannel//dc管理
     withStats    bool//是否开启状态监控
 }
-Session
+
+== Session
 一个会话管理多个peer
 
 // Session represents a set of peers. Transports inside a SessionLocal
+
 // are automatically subscribed to each other.
+
 type Session interface {//Session是一组接口，具体的实现在SessionLocal里
     ID() string
     Publish(router Router, r Receiver)//把Receiver的流发布到router中，给Session中的每个Peer增加一个
@@ -74,7 +79,8 @@ type SessionLocal struct {//SessionLocal是真实的管理类，当然上层业�
     datachannels   []*Datachannel//dc管理
     onCloseHandler func()//关闭时回调
 }
-Router
+
+== Router
 路由，表示流从哪个receiver接收，下发到哪个downtrack
 
 // Router defines a track rtp/rtcp Router
@@ -100,10 +106,12 @@ type router struct {//路由
     bufferFactory *buffer.Factory//buffer管理
     writeRTCP     func([]rtcp.Packet) error
 }
-Peer
+
+== Peer
 一个peer对应一个客户端，包含一个publisher和subscriber
 
 // PeerLocal represents a pair peer connection
+
 type PeerLocal struct {//代表SFU端本地peer
     sync.Mutex
     id       string
@@ -114,8 +122,8 @@ type PeerLocal struct {//代表SFU端本地peer
     publisher  *Publisher//发布者
     subscriber *Subscriber//订阅者
 
-  OnOffer                    func(*webrtc.SessionDescription)//服务端发起协商(negotiate)时调用此接口
-  OnIceCandidate             func(*webrtc.ICECandidateInit, int)//服务端收集到候选(candidate)时调用
+    OnOffer                    func(*webrtc.SessionDescription)//服务端发起协商(negotiate)时调用此接口
+    OnIceCandidate             func(*webrtc.ICECandidateInit, int)//服务端收集到候选(candidate)时调用
     OnICEConnectionStateChange func(webrtc.ICEConnectionState)//服务器ICE状态改变时调用
 
     remoteAnswerPending bool//远程是否answer中
@@ -126,7 +134,8 @@ type SessionProvider interface {
   //只有一个GetSession方法，业务可以派生SFU结构体来构建自己的类，SFU也包含这个GetSession方法
     GetSession(sid string) (Session, WebRTCTransportConfig)
 }
-Publisher
+
+== Publisher
 Publisher是管理webrtc.TrackRemote和webrtc.RTPReceiver
 
 type Publisher struct {
@@ -156,24 +165,8 @@ type PublisherTrack struct {//封装了TrackRemote和Receiver
     // want a single track (for recording/ processing) or get all the tracks (for load balancing)
     clientRelay bool//标记为客户端或服务端
 }
-Subscriber
-type Subscriber struct {
-    sync.RWMutex
 
-    id string
-    pc *webrtc.PeerConnection//封装下行PC，从客户端接收流
-    me *webrtc.MediaEngine
-
-    tracks     map[string][]*DownTrack//管理downtrack
-    channels   map[string]*webrtc.DataChannel//管理dc
-    candidates []webrtc.ICECandidateInit
-
-    negotiate func()//协商回调
-    closeOnce sync.Once
-
-    noAutoSubscribe bool//不自动订阅，router.AddDownTracks时会直接返回，并不添加track
-}
-Receiver
+== Receiver
 receiver从客户端接收rtp流，并发送rtcp
 
 // Receiver defines a interface for a track receivers
@@ -225,3 +218,21 @@ type WebRTCReceiver struct {//WebRTCReceiver实现了Receiver的接口，是实�
     onCloseHandler func()//关闭回调函数
 }
 其实，真正收流并转发的是WebRTCReceiver，参考WebRTCReceiver.writeRTP接口
+
+== Subscriber
+type Subscriber struct {
+    sync.RWMutex
+
+    id string
+    pc *webrtc.PeerConnection//封装下行PC，从客户端接收流
+    me *webrtc.MediaEngine
+
+    tracks     map[string][]*DownTrack//管理downtrack
+    channels   map[string]*webrtc.DataChannel//管理dc
+    candidates []webrtc.ICECandidateInit
+
+    negotiate func()//协商回调
+    closeOnce sync.Once
+
+    noAutoSubscribe bool//不自动订阅，router.AddDownTracks时会直接返回，并不添加track
+}
