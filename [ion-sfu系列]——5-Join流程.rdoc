@@ -223,15 +223,15 @@ func (p *PeerLocal) Answer(sdp webrtc.SessionDescription) (*webrtc.SessionDescri
 4 总结
 总结一下：
 
-连接成功，创建PeerLocal，Join信令进入Handle函数
-PeerLocal.Join
-获取或创建一个session
-给PeerLocal创建Subscriber和Publisher，并设置他们的一些回调函数
-使PeerLocal订阅session中的其他peer，因为此时其他peer可能正在推流
-router.AddDownTracks—》router.AddDownTrack—》Subscriber.AddDownTrack/Receiver.AddDownTrack
-PeerLocal.Subscriber().negotiate()；订阅好了，协商，这里是第二次重协商，完成后客户端可以收到其他人的流了
+* 连接成功，创建PeerLocal，Join信令进入Handle函数
+* PeerLocal.Join
+* 获取或创建一个session
+* 给PeerLocal创建Subscriber和Publisher，并设置他们的一些回调函数
+* 使PeerLocal订阅session中的其他peer，因为此时其他peer可能正在推流
+* * router.AddDownTracks—》router.AddDownTrack—》Subscriber.AddDownTrack/Receiver.AddDownTrack
+* * PeerLocal.Subscriber().negotiate()；订阅好了，协商，这里是第二次重协商，完成后客户端可以收到其他人的流了
 
-PeerLocal.Answer生成answer
-信令发送answer
-客户端收到answer后，完成第一次协商，此时pub的dc通道打通了（在前边的文章有一张图，作为参考）
+* PeerLocal.Answer生成answer
+* 信令发送answer
+* 客户端收到answer后，完成第一次协商，此时pub的dc通道打通了（在前边的文章有一张图，作为参考）
 ![](https://pic3.zhimg.com/80/v2-08b745f1b59208df75eb8560594995d2_1440w.jpg)
